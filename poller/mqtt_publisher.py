@@ -19,7 +19,7 @@ Topics (prefix configurable, default solar/inverter):
     solar/inverter/status         "online" / "offline" (retained, LWT)    (out)
     solar/inverter/controls       current control settings as JSON        (out)
     solar/inverter/controls/<name>  each setting on its own topic         (out)
-    solar/inverter/cmd            {"power_limit_pct": 80, ...} JSON        (in)
+    solar/inverter/cmd            {"inverter_on": 0, ...} JSON             (in)
     solar/inverter/cmd/<name>     single setting, payload is the value     (in)
 
 Design notes:

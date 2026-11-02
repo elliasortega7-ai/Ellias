@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Solar Inverter Monitor</title>
+<title>SureSine Inverter Monitor</title>
 <style>
   :root {
     color-scheme: light;
@@ -15,8 +15,8 @@
     --grid:           #e1e0d9;
     --baseline:       #c3c2b7;
     --border:         rgba(11,11,11,0.10);
-    --series-pv:      #2a78d6;  /* categorical slot 1: blue   */
-    --series-load:    #008300;  /* categorical slot 2: green  */
+    --series-ac:      #2a78d6;  /* categorical slot 1: blue   */
+    --series-dc:      #008300;  /* categorical slot 2: green  */
     --series-batt:    #e87ba4;  /* categorical slot 3: magenta*/
     --status-good:    #0ca30c;
     --status-warning: #fab219;
@@ -33,8 +33,8 @@
       --grid:           #2c2c2a;
       --baseline:       #383835;
       --border:         rgba(255,255,255,0.10);
-      --series-pv:      #3987e5;
-      --series-load:    #008300;
+      --series-ac:      #3987e5;
+      --series-dc:      #008300;
       --series-batt:    #d55181;
     }
   }
@@ -53,8 +53,8 @@
     border: 1px solid var(--border); background: var(--surface-1); color: var(--text-secondary);
   }
   .pill .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--text-muted); }
-  .pill.generating .dot { background: var(--status-good); }
-  .pill.standby   .dot { background: var(--status-warning); }
+  .pill.good .dot    { background: var(--status-good); }
+  .pill.standby .dot, .pill.warning .dot { background: var(--status-warning); }
   .pill.fault .dot, .pill.offline .dot { background: var(--status-critical); }
 
   .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px; margin-bottom: 16px; }
@@ -91,6 +91,16 @@
   .tooltip .row .k { display: inline-flex; align-items: center; gap: 6px; color: var(--text-secondary); }
   .tooltip .row .k i { width: 9px; height: 9px; border-radius: 2px; display: inline-block; }
 
+  .issues { display: flex; flex-wrap: wrap; gap: 8px; padding-bottom: 8px; }
+  .issue {
+    display: inline-flex; align-items: center; gap: 7px; font-size: 13px;
+    padding: 4px 11px; border-radius: 8px; border: 1px solid var(--border); color: var(--text-secondary);
+  }
+  .issue .dot { width: 8px; height: 8px; border-radius: 50%; }
+  .issue.fault .dot { background: var(--status-critical); }
+  .issue.alarm .dot { background: var(--status-warning); }
+  .issue.ok .dot    { background: var(--status-good); }
+
   details { margin-top: 4px; }
   summary { cursor: pointer; color: var(--text-secondary); font-size: 13px; padding: 4px 0; }
   table { border-collapse: collapse; width: 100%; font-size: 12.5px; font-variant-numeric: tabular-nums; }
@@ -99,22 +109,26 @@
   th:first-child, td:first-child { text-align: left; }
   .empty { color: var(--text-muted); padding: 30px 0 38px; text-align: center; }
 
+  .ctlgroup { color: var(--text-muted); font-size: 12px; font-weight: 600; text-transform: uppercase;
+              letter-spacing: .04em; margin: 12px 0 8px; }
+  .ctlgroup:first-of-type { margin-top: 6px; }
   .controls { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 16px 24px; align-items: end; }
   .ctl { display: flex; flex-direction: column; gap: 7px; }
   .ctl > label { color: var(--text-secondary); font-size: 12.5px; }
   .ctl .row2 { display: flex; align-items: center; gap: 12px; }
-  .ctl input[type=range] { flex: 1; accent-color: var(--series-pv); }
+  .ctl input[type=range] { flex: 1; accent-color: var(--series-ac); }
   .ctl .val { font-variant-numeric: tabular-nums; font-weight: 650; min-width: 66px; text-align: right; }
-  .switch { display: inline-flex; gap: 8px; }
-  .switch button {
+  .switch, .actions { display: inline-flex; gap: 8px; flex-wrap: wrap; }
+  .switch button, .actions button {
     cursor: pointer; border: 1px solid var(--border); background: var(--surface-1);
     color: var(--text-secondary); border-radius: 8px; padding: 7px 16px; font: inherit; font-weight: 600;
   }
   .switch button.sel-on  { background: var(--status-good);     border-color: var(--status-good);     color: #fff; }
   .switch button.sel-off { background: var(--status-critical); border-color: var(--status-critical); color: #fff; }
-  .ctlbar { display: flex; align-items: center; gap: 14px; margin-top: 16px; flex-wrap: wrap; }
+  .switch button:disabled, .actions button:disabled { opacity: .5; cursor: default; }
+  .ctlbar { display: flex; align-items: center; gap: 14px; margin: 16px 0 8px; flex-wrap: wrap; }
   .ctlbar button.apply {
-    cursor: pointer; border: 1px solid var(--series-pv); background: var(--series-pv);
+    cursor: pointer; border: 1px solid var(--series-ac); background: var(--series-ac);
     color: #fff; border-radius: 8px; padding: 8px 20px; font: inherit; font-weight: 650;
   }
   .ctlbar button.apply:disabled { opacity: .45; cursor: default; }
@@ -126,7 +140,7 @@
 <body>
 <div class="wrap">
   <header>
-    <h1>Solar Inverter Monitor</h1>
+    <h1 id="title">SureSine Inverter Monitor</h1>
     <span class="sub" id="meta">connecting&hellip;</span>
     <span class="pill offline" id="statusPill"><span class="dot"></span><span id="statusText">Offline</span></span>
   </header>
@@ -134,41 +148,46 @@
   <div class="tiles">
     <div class="tile"><div class="label">AC output power</div>
       <div class="value" id="tAc">&ndash;</div><div class="note" id="tAcNote"></div></div>
-    <div class="tile"><div class="label">Energy today</div>
-      <div class="value" id="tEnergy">&ndash;</div><div class="note" id="tEnergyNote"></div></div>
-    <div class="tile"><div class="label">Battery charge</div>
-      <div class="value" id="tSoc">&ndash;</div><div class="note" id="tSocNote"></div></div>
-    <div class="tile"><div class="label">Inverter temperature</div>
+    <div class="tile"><div class="label">Battery</div>
+      <div class="value" id="tBatt">&ndash;</div><div class="note" id="tBattNote"></div></div>
+    <div class="tile"><div class="label">Heatsink temperature</div>
       <div class="value" id="tTemp">&ndash;</div><div class="note" id="tTempNote"></div></div>
+    <div class="tile"><div class="label">Energy delivered</div>
+      <div class="value" id="tEnergy">&ndash;</div><div class="note" id="tEnergyNote"></div></div>
+  </div>
+
+  <div class="card" style="padding-bottom:8px">
+    <h2>Faults &amp; alarms</h2>
+    <div class="desc">Faults stop the inverter; alarms are warnings and it keeps running.</div>
+    <div class="issues" id="issues"><span class="issue"><span class="dot"></span>waiting for data&hellip;</span></div>
   </div>
 
   <div class="card" id="controlCard" hidden>
     <h2>Inverter controls</h2>
-    <div class="desc">Cloud Control: settings you change here are written to the inverter over Modbus (dashboard &rarr; poller &rarr; FC&nbsp;06 write). An MQTT command to <code id="cmdTopic">solar/inverter/cmd</code> does exactly the same thing.</div>
-    <div class="controls" id="controlBody"></div>
+    <div class="desc">Cloud Control: every command here is written to the inverter over Modbus (coils with FC&nbsp;05, settings with FC&nbsp;06). An MQTT message to <code>solar/inverter/cmd</code> does exactly the same thing.</div>
+    <div id="controlBody"></div>
     <div class="ctlbar">
-      <button class="apply" id="applyBtn" disabled>Apply changes</button>
+      <button class="apply" id="applyBtn" disabled hidden>Apply settings</button>
       <span class="ctlmsg" id="ctlMsg"></span>
     </div>
   </div>
 
   <div class="card">
-    <h2>Power flow</h2>
-    <div class="desc">Solar generation, house consumption, and battery power (positive = discharging into the house).</div>
+    <h2>Power</h2>
+    <div class="desc">AC power delivered to your loads, and DC power drawn from the battery (battery voltage &times; current). The gap between them is the inverter's conversion loss.</div>
     <div class="legend">
-      <span><i style="background:var(--series-pv)"></i>PV generation</span>
-      <span><i style="background:var(--series-load)"></i>House load</span>
-      <span><i style="background:var(--series-batt)"></i>Battery</span>
+      <span><i style="background:var(--series-ac)"></i>AC output</span>
+      <span><i style="background:var(--series-dc)"></i>DC input</span>
     </div>
     <div id="powerChart"></div>
     <div class="tooltip" id="powerTip"></div>
   </div>
 
   <div class="card">
-    <h2>Battery state of charge</h2>
-    <div class="desc">Rolling history from the poll buffer.</div>
-    <div id="socChart"></div>
-    <div class="tooltip" id="socTip"></div>
+    <h2>Battery voltage</h2>
+    <div class="desc">If it falls below the low voltage disconnect (LVD) setting, the inverter shuts its AC output off to protect the battery.</div>
+    <div id="voltChart"></div>
+    <div class="tooltip" id="voltTip"></div>
   </div>
 
   <div class="card" style="padding-bottom:14px">
@@ -184,6 +203,7 @@
 const css = name => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
 const fmtTime = ts => new Date(ts * 1000).toLocaleTimeString([], {hour:"2-digit", minute:"2-digit", second:"2-digit"});
 const fmtW = w => Math.abs(w) >= 10000 ? (w/1000).toFixed(1) + " kW" : Math.round(w) + " W";
+const esc = t => String(t).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 
 let samples = [];
 
@@ -219,8 +239,7 @@ function lineChart(mountId, tipId, seriesDefs, opts) {
     let g = "";
     for (const v of niceTicks(vmin, vmax)) {
       const y = py(v);
-      const major = Math.abs(v) < 1e-9 && vmin < 0;
-      g += `<line x1="${PAD.l}" x2="${W - PAD.r}" y1="${y}" y2="${y}" stroke="${major ? css('--baseline') : css('--grid')}" stroke-width="1"/>`;
+      g += `<line x1="${PAD.l}" x2="${W - PAD.r}" y1="${y}" y2="${y}" stroke="${css('--grid')}" stroke-width="1"/>`;
       g += `<text x="${PAD.l - 7}" y="${y + 3.5}" text-anchor="end">${opts.fmtTick(v)}</text>`;
     }
     const nx = Math.max(2, Math.floor((W - PAD.l - PAD.r) / 130));
@@ -229,6 +248,16 @@ function lineChart(mountId, tipId, seriesDefs, opts) {
       g += `<text x="${x}" y="${H - 6}" text-anchor="middle">${fmtTime(t)}</text>`;
     }
     g += `<line x1="${PAD.l}" x2="${W - PAD.r}" y1="${H - PAD.b}" y2="${H - PAD.b}" stroke="${css('--baseline')}" stroke-width="1"/>`;
+
+    // Optional horizontal reference line (e.g. the LVD setting).
+    if (opts.refLine) {
+      const ref = opts.refLine();
+      if (ref && ref.value > vmin && ref.value < vmax) {
+        const y = py(ref.value);
+        g += `<line x1="${PAD.l}" x2="${W - PAD.r}" y1="${y}" y2="${y}" stroke="${css('--status-critical')}" stroke-width="1" stroke-dasharray="5 4"/>`;
+        g += `<text x="${PAD.l + 6}" y="${y - 5}">${esc(ref.label)}</text>`;
+      }
+    }
 
     const labelYs = [];
     for (const sd of seriesDefs) {
@@ -268,17 +297,31 @@ function lineChart(mountId, tipId, seriesDefs, opts) {
   return render;
 }
 
+let controlValues = {};   // latest control/setting values from /api/controls
+
 const drawPower = lineChart("powerChart", "powerTip", [
-  { key: "pv_power",      name: "PV",      color: "--series-pv" },
-  { key: "load_power",    name: "Load",    color: "--series-load" },
-  { key: "battery_power", name: "Battery", color: "--series-batt" },
-], { height: 250, min: 0, fmtTick: v => Math.abs(v) >= 1000 ? (v/1000) + "k" : v, fmtVal: fmtW });
+  { key: "ac_power", name: "AC out", color: "--series-ac" },
+  { key: "dc_power", name: "DC in",  color: "--series-dc" },
+], { height: 230, min: 0, fmtTick: v => Math.round(v), fmtVal: fmtW });
 
-const drawSoc = lineChart("socChart", "socTip", [
-  { key: "battery_soc", name: "SOC", color: "--series-pv" },
-], { height: 160, min: 0, max: 100, clampMin: 0, fmtTick: v => v + "%", fmtVal: v => v.toFixed(0) + "%" });
+const drawVolt = lineChart("voltChart", "voltTip", [
+  { key: "battery_voltage", name: "Battery", color: "--series-batt" },
+], { height: 180, fmtTick: v => v.toFixed(1) + " V", fmtVal: v => v.toFixed(2) + " V",
+     refLine: () => controlValues.low_voltage_disconnect !== undefined
+       ? { value: controlValues.low_voltage_disconnect, label: `LVD ${controlValues.low_voltage_disconnect.toFixed(2)} V` } : null });
 
-const STATUS = { 0: ["standby", "Standby"], 1: ["generating", "Generating"], 2: ["fault", "Fault"] };
+// ---- Status decoding (SureSine 2 MODBUS spec, MS-003763) ----
+const LED = {   // led_state (0x005D): [pill class, label]
+  0: ["offline", "Off"], 1: ["standby", "OK · AC off"], 2: ["good", "OK · AC on"],
+  3: ["standby", "Standby"], 4: ["warning", "Low voltage warning"], 5: ["fault", "Low voltage disconnect"],
+  6: ["fault", "Critical fault"], 7: ["fault", "Fault"],
+};
+const FAULT_BITS = { 1: "AC overcurrent", 2: "AC short-circuit", 3: "High voltage disconnect (HVD)",
+  4: "Low voltage disconnect (LVD)", 5: "Heatsink over-temperature (95 °C)", 6: "Inverter fault" };
+const ALARM_BITS = { 0: "Heatsink sensor disconnected", 1: "Heatsink sensor shorted",
+  2: "Ambient sensor disconnected", 3: "Ambient sensor shorted", 4: "High battery voltage",
+  5: "Low battery voltage", 7: "AC overcurrent", 8: "Heatsink above 90 °C", 9: "AC overcurrent" };
+const bitsSet = (value, names) => Object.keys(names).filter(b => (value >> b) & 1).map(b => names[b]);
 
 function updateTiles(s) {
   const pill = document.getElementById("statusPill"), st = document.getElementById("statusText");
@@ -287,36 +330,44 @@ function updateTiles(s) {
     document.getElementById("meta").textContent = "no connection to inverter";
     return;
   }
-  const [cls, label] = STATUS[s.status] || STATUS[2];
+  const [cls, label] = LED[s.led_state] || ["fault", "Unknown state " + s.led_state];
   pill.className = "pill " + cls; st.textContent = label;
+  const dip = [0, 1, 2, 3].map(i => (s.dip_switch >> i) & 1 ? "↑" : "↓").join("");
   document.getElementById("meta").textContent =
-    `polled ${fmtTime(s.timestamp)} · grid ${s.ac_voltage.toFixed(1)} V / ${s.grid_frequency.toFixed(2)} Hz`;
+    `polled ${fmtTime(s.timestamp)} · ${Math.round(s.rated_power)} W · ${Math.round(s.rated_dc_voltage)} V DC → ` +
+    `${Math.round(s.rated_ac_voltage)} V ${s.rated_frequency} Hz · DIP ${dip}`;
 
   const set = (id, html) => document.getElementById(id).innerHTML = html;
-  set("tAc", s.ac_power >= 10000 ? (s.ac_power/1000).toFixed(2) + '<span class="unit">kW</span>'
-                                 : Math.round(s.ac_power) + '<span class="unit">W</span>');
-  set("tAcNote", `PV ${fmtW(s.pv_power)} · load ${fmtW(s.load_power)}`);
-  set("tEnergy", s.energy_today.toFixed(1) + '<span class="unit">kWh</span>');
-  set("tEnergyNote", `lifetime ${(s.energy_total/1000).toFixed(1)} MWh`);
-  set("tSoc", Math.round(s.battery_soc) + '<span class="unit">%</span>');
-  set("tSocNote", s.battery_power > 25 ? `discharging at ${fmtW(s.battery_power)}`
-      : s.battery_power < -25 ? `charging at ${fmtW(-s.battery_power)}` : "idle");
-  set("tTemp", s.temperature.toFixed(1) + '<span class="unit">&deg;C</span>');
-  set("tTempNote", `battery ${s.battery_voltage.toFixed(1)} V`);
+  set("tAc", Math.round(s.ac_power) + '<span class="unit">W</span>');
+  set("tAcNote", s.run_state ? `${s.ac_voltage.toFixed(1)} V · ${s.ac_current.toFixed(2)} A` : "AC output is off");
+  set("tBatt", s.battery_voltage.toFixed(2) + '<span class="unit">V</span>');
+  set("tBattNote", `drawing ${s.battery_current.toFixed(1)} A · ${fmtW(s.battery_voltage * s.battery_current)}`);
+  set("tTemp", Math.round(s.heatsink_temp) + '<span class="unit">&deg;C</span>');
+  set("tTempNote", `internal ${Math.round(s.internal_temp)} °C`);
+  set("tEnergy", s.kwh_total.toFixed(1) + '<span class="unit">kWh</span>');
+  set("tEnergyNote", `${s.kwh_resettable.toFixed(1)} kWh since reset · ${Math.round(s.hourmeter)} h on`);
+
+  const issues = bitsSet(s.fault, FAULT_BITS).map(t => `<span class="issue fault"><span class="dot"></span>Fault: ${t}</span>`)
+    .concat(bitsSet(s.alarm, ALARM_BITS).map(t => `<span class="issue alarm"><span class="dot"></span>Alarm: ${t}</span>`));
+  if (s.heatsink_temp_status === 2) issues.push('<span class="issue alarm"><span class="dot"></span>Heatsink temperature sensor failure</span>');
+  if (s.internal_temp_status === 2) issues.push('<span class="issue alarm"><span class="dot"></span>Internal temperature sensor failure</span>');
+  set("issues", issues.length ? issues.join("") : '<span class="issue ok"><span class="dot"></span>No faults or alarms</span>');
 }
 
 function updateTable() {
   const cols = [
     ["Time", s => fmtTime(s.timestamp)],
-    ["PV (W)", s => Math.round(s.pv_power)],
-    ["Load (W)", s => Math.round(s.load_power)],
-    ["Battery (W)", s => Math.round(s.battery_power)],
-    ["SOC (%)", s => Math.round(s.battery_soc)],
-    ["AC out (W)", s => Math.round(s.ac_power)],
+    ["AC (W)", s => Math.round(s.ac_power)],
     ["AC (V)", s => s.ac_voltage.toFixed(1)],
-    ["Freq (Hz)", s => s.grid_frequency.toFixed(2)],
-    ["Temp (°C)", s => s.temperature.toFixed(1)],
-    ["Today (kWh)", s => s.energy_today.toFixed(1)],
+    ["AC (A)", s => s.ac_current.toFixed(2)],
+    ["Batt (V)", s => s.battery_voltage.toFixed(2)],
+    ["Batt (A)", s => s.battery_current.toFixed(2)],
+    ["DC in (W)", s => Math.round(s.dc_power)],
+    ["Heatsink (°C)", s => Math.round(s.heatsink_temp)],
+    ["Internal (°C)", s => Math.round(s.internal_temp)],
+    ["Fault", s => s.fault],
+    ["Alarm", s => s.alarm],
+    ["Total (kWh)", s => s.kwh_total.toFixed(1)],
   ];
   const rows = samples.slice(-12).reverse();
   document.getElementById("dataTable").innerHTML =
@@ -325,71 +376,21 @@ function updateTable() {
 }
 
 // ---- Inverter controls (the Cloud Control write path) ----
-let controlEls = {};        // name -> { get, set } widget accessors
+// switch  -> On/Off buttons, sent immediately (coil write)
+// action  -> one-shot button, sent immediately (coil write)
+// setting -> slider, sent with "Apply settings" (EEPROM register write)
+let switchEls = {};         // name -> { set } for switches
+let settingEls = {};        // name -> { get, set } for settings
 let controlsBuilt = false;
-let controlsDirty = false;  // true while the user has unsent edits
+let settingsDirty = false;  // true while the user has unsent slider edits
 
 function setCtlMsg(text, cls) {
   const m = document.getElementById("ctlMsg");
   m.textContent = text; m.className = "ctlmsg" + (cls ? " " + cls : "");
 }
-function markDirty() {
-  controlsDirty = true;
-  document.getElementById("applyBtn").disabled = false;
-  setCtlMsg("unsaved changes", "");
-}
 
-function buildControls(defs, values) {
-  const body = document.getElementById("controlBody");
-  body.innerHTML = ""; controlEls = {};
-  for (const def of defs) {
-    const wrap = document.createElement("div");
-    wrap.className = "ctl";
-    const label = document.createElement("label");
-    label.textContent = def.label || def.name;
-    wrap.appendChild(label);
-    const start = Number(values[def.name] ?? def.default ?? def.min ?? 0);
-    if (def.min === 0 && def.max === 1) {          // boolean -> On/Off switch
-      const sw = document.createElement("div"); sw.className = "switch";
-      const on = document.createElement("button"), off = document.createElement("button");
-      on.textContent = "On"; off.textContent = "Off";
-      let cur = start ? 1 : 0;
-      const paint = () => { on.className = cur ? "sel-on" : ""; off.className = cur ? "" : "sel-off"; };
-      on.onclick = () => { cur = 1; paint(); markDirty(); };
-      off.onclick = () => { cur = 0; paint(); markDirty(); };
-      paint(); sw.append(on, off); wrap.appendChild(sw);
-      controlEls[def.name] = { get: () => cur, set: v => { cur = Number(v) ? 1 : 0; paint(); } };
-    } else {                                        // numeric -> slider + readout
-      const row = document.createElement("div"); row.className = "row2";
-      const range = document.createElement("input");
-      range.type = "range"; range.min = def.min; range.max = def.max;
-      range.step = (def.max - def.min) > 200 ? 50 : 1;
-      const out = document.createElement("span"); out.className = "val";
-      const unit = def.unit ? " " + def.unit : "";
-      const show = () => out.textContent = range.value + unit;
-      range.value = start; show();
-      range.oninput = () => { show(); markDirty(); };
-      row.append(range, out); wrap.appendChild(row);
-      controlEls[def.name] = { get: () => Number(range.value), set: v => { range.value = v; show(); } };
-    }
-    body.appendChild(wrap);
-  }
-  document.getElementById("controlCard").hidden = defs.length === 0;
-  document.getElementById("applyBtn").onclick = applyControls;
-  controlsBuilt = true;
-}
-
-function syncControlValues(values) {
-  if (controlsDirty) return;   // never clobber edits the user hasn't applied yet
-  for (const name in controlEls)
-    if (values[name] !== undefined) controlEls[name].set(values[name]);
-}
-
-async function applyControls() {
-  const btn = document.getElementById("applyBtn");
-  const payload = {};
-  for (const name in controlEls) payload[name] = controlEls[name].get();
-  btn.disabled = true; setCtlMsg("sending…", "");
+async function sendCommand(payload, what) {
+  setCtlMsg(`sending ${what}…`, "");
   try {
     const res = await fetch("/api/command", {
       method: "POST", headers: { "Content-Type": "application/json" },
@@ -397,22 +398,122 @@ async function applyControls() {
     });
     const data = await res.json();
     if (res.ok) {
-      controlsDirty = false;
-      syncControlValues(data.values || {});
-      setCtlMsg("applied ✓ written to the inverter", "ok");
-    } else {
-      setCtlMsg(data.error || "command rejected", "err"); btn.disabled = false;
+      controlValues = data.values || controlValues;
+      setCtlMsg(`${what}: written to the inverter ✓`, "ok");
+      refresh();   // show the effect now instead of at the next 3 s tick
+      return true;
     }
+    setCtlMsg(data.error || `${what}: the inverter rejected the command`, "err");
   } catch (e) {
-    setCtlMsg("network error", "err"); btn.disabled = false;
+    setCtlMsg("network error", "err");
   }
+  return false;
+}
+
+function group(title, body) {
+  const h = document.createElement("div"); h.className = "ctlgroup"; h.textContent = title;
+  body.appendChild(h);
+  const grid = document.createElement("div"); grid.className = "controls";
+  body.appendChild(grid);
+  return grid;
+}
+
+function buildControls(defs, values) {
+  const body = document.getElementById("controlBody");
+  body.innerHTML = ""; switchEls = {}; settingEls = {};
+  const switches = defs.filter(d => d.kind === "switch");
+  const actions = defs.filter(d => d.kind === "action");
+  const settings = defs.filter(d => (d.kind || "setting") === "setting");
+
+  if (switches.length) {
+    const grid = group("Switches", body);
+    for (const def of switches) {
+      const wrap = document.createElement("div"); wrap.className = "ctl";
+      const label = document.createElement("label"); label.textContent = def.label || def.name;
+      const sw = document.createElement("div"); sw.className = "switch";
+      const on = document.createElement("button"), off = document.createElement("button");
+      on.textContent = def.name === "relay_closed" ? "Closed" : "On";
+      off.textContent = def.name === "relay_closed" ? "Open" : "Off";
+      let cur = values[def.name];
+      const paint = () => { on.className = cur === 1 ? "sel-on" : ""; off.className = cur === 0 ? "sel-off" : ""; };
+      const send = async v => {
+        on.disabled = off.disabled = true;
+        if (await sendCommand({ [def.name]: v }, `${def.label} ${v ? on.textContent : off.textContent}`)) {
+          cur = controlValues[def.name] ?? v; paint();
+        }
+        on.disabled = off.disabled = false;
+      };
+      on.onclick = () => send(1);
+      off.onclick = () => {
+        if (def.name === "inverter_on" && !confirm("Turn the inverter's AC output off? Everything plugged into it will lose power.")) return;
+        send(0);
+      };
+      paint(); sw.append(on, off); wrap.append(label, sw); grid.appendChild(wrap);
+      switchEls[def.name] = { set: v => { cur = Number(v); paint(); } };
+    }
+  }
+
+  if (actions.length) {
+    const grid = group("Actions", body);
+    const wrap = document.createElement("div"); wrap.className = "ctl"; wrap.style.gridColumn = "1 / -1";
+    const row = document.createElement("div"); row.className = "actions";
+    for (const def of actions) {
+      const b = document.createElement("button"); b.textContent = def.label || def.name;
+      b.onclick = async () => {
+        if (def.confirm && !confirm(def.confirm)) return;
+        b.disabled = true; await sendCommand({ [def.name]: 1 }, def.label); b.disabled = false;
+      };
+      row.appendChild(b);
+    }
+    wrap.appendChild(row); grid.appendChild(wrap);
+  }
+
+  if (settings.length) {
+    const grid = group("Battery protection settings (saved in the inverter's EEPROM)", body);
+    for (const def of settings) {
+      const wrap = document.createElement("div"); wrap.className = "ctl";
+      const label = document.createElement("label"); label.textContent = def.label || def.name;
+      const row = document.createElement("div"); row.className = "row2";
+      const range = document.createElement("input");
+      range.type = "range"; range.min = def.min; range.max = def.max; range.step = def.step || 1;
+      const out = document.createElement("span"); out.className = "val";
+      const digits = (String(def.step || 1).split(".")[1] || "").length;
+      const show = () => out.textContent = Number(range.value).toFixed(digits) + (def.unit ? " " + def.unit : "");
+      range.value = values[def.name] ?? def.min; show();
+      range.oninput = () => {
+        show(); settingsDirty = true;
+        document.getElementById("applyBtn").disabled = false; setCtlMsg("unsaved setting changes", "");
+      };
+      row.append(range, out); wrap.append(label, row); grid.appendChild(wrap);
+      settingEls[def.name] = { get: () => Number(range.value), set: v => { range.value = v; show(); } };
+    }
+    const btn = document.getElementById("applyBtn");
+    btn.hidden = false;
+    btn.onclick = async () => {
+      const payload = {};
+      for (const name in settingEls) payload[name] = settingEls[name].get();
+      btn.disabled = true;
+      if (await sendCommand(payload, "settings")) { settingsDirty = false; syncControlValues(controlValues); }
+      else btn.disabled = false;
+    };
+  }
+
+  document.getElementById("controlCard").hidden = defs.length === 0;
+  controlsBuilt = true;
+}
+
+function syncControlValues(values) {
+  for (const name in switchEls) if (values[name] !== undefined) switchEls[name].set(values[name]);
+  if (settingsDirty) return;   // never clobber edits the user hasn't applied yet
+  for (const name in settingEls) if (values[name] !== undefined) settingEls[name].set(values[name]);
 }
 
 async function refreshControls() {
   try {
     const data = await fetch("/api/controls").then(r => r.json());
-    if (!controlsBuilt) buildControls(data.controls || [], data.values || {});
-    else syncControlValues(data.values || {});
+    controlValues = data.values || {};
+    if (!controlsBuilt) buildControls(data.controls || [], controlValues);
+    else syncControlValues(controlValues);
   } catch (e) { /* keep last-known state */ }
 }
 
@@ -423,8 +524,9 @@ async function refresh() {
       fetch("/api/history").then(r => r.json()),
     ]);
     samples = hist.samples;
+    for (const s of samples) s.dc_power = s.battery_voltage * s.battery_current;
     updateTiles(live);
-    drawPower(); drawSoc(); updateTable();
+    drawPower(); drawVolt(); updateTable();
   } catch (e) {
     updateTiles(null);
   }
@@ -433,8 +535,8 @@ async function refresh() {
 
 refresh();
 setInterval(refresh, 3000);
-window.addEventListener("resize", () => { drawPower(); drawSoc(); });
-window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => { drawPower(); drawSoc(); });
+window.addEventListener("resize", () => { drawPower(); drawVolt(); });
+window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => { drawPower(); drawVolt(); });
 </script>
 </body>
 </html>

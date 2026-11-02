@@ -5,13 +5,13 @@
     "port": 5020,
     "device_id": 1,
     "serial": {
-      "port": "COM3",
+      "port": "/dev/ttyUSB0",
       "baudrate": 9600,
       "parity": "N",
-      "stopbits": 1,
+      "stopbits": 2,
       "bytesize": 8
     },
-    "comment": "mode 'tcp' = networked inverter or the simulator (host/port; real inverters use 502). mode 'serial' = RS-485 via USB adapter (uses the 'serial' block; port is COMx on Windows or /dev/ttyUSB0 on Linux). device_id is the Modbus unit/slave id."
+    "comment": "mode 'tcp' = the simulator (host 127.0.0.1, port 5020) or a networked inverter (port 502; on the SureSine 2 only the 700-2500 W models have Ethernet). mode 'serial' = the real SureSine over RS-485 via a USB adapter, using the 'serial' block: the SureSine 2 spec fixes 9600 baud, 8 data bits, no parity, 2 stop bits; port is /dev/ttyUSB0 on the Raspberry Pi (COMx on Windows). device_id is the Modbus id (SureSine default 1)."
   },
   "poller": {
     "interval_seconds": 3,
@@ -44,8 +44,11 @@
     "listen_port": 5020,
     "time_speed": 60,
     "start_hour": 8.5,
-    "rated_power_w": 8000,
-    "battery_capacity_kwh": 10.0,
-    "comment": "time_speed 60 = one simulated day passes in 24 real minutes so you can watch the full solar curve. Set to 1 for real time."
+    "rated_power_w": 300,
+    "ac_voltage": 120.0,
+    "frequency_hz": 60,
+    "battery_capacity_ah": 100,
+    "solar_charger_amps": 15,
+    "comment": "Simulates a SureSine 2 300 W / 12 V / 120 V 60 Hz with a 100 Ah battery and a solar charger topping it up by day. time_speed 60 = one simulated day in 24 real minutes; set to 1 for real time."
   }
 }

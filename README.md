@@ -1,184 +1,166 @@
-# Solar Inverter Monitor (with simulator)
+# SureSine Inverter Monitor (with simulator)
 
-Poll live data from a solar inverter and display it on a web dashboard.
-Since the real inverter isn't available yet, this repo includes a **simulator**
-that behaves like one, speaking the same protocol a real inverter would —
-so when the hardware arrives, you point the poller at it and nothing else
-changes.
+Poll live data from a **Morningstar SureSine 2** inverter over Modbus, show it
+on a web dashboard, and send it commands. The register map comes from
+Morningstar's *SureSine 2 Inverter MODBUS Specification v1* (MS-003763).
+The repo also includes a **simulator** that answers the same registers and
+coils as the real unit, so everything can be tested before the RS-485 wiring
+is done. Switching to the real inverter is a `config.json` change.
 
 ## Architecture
 
-This follows the standard local-polling pattern for inverters (see the API
-overview doc): the inverter exposes its data as scaled 16-bit **Modbus**
-registers, and an edge client (e.g., a Raspberry Pi) acts as the Modbus
-*master* — the inverter never volunteers data, the client must ask for it.
-The poller then fans the data out three ways: it **stores** it in SQLite,
-**publishes** it over MQTT, and **serves** it to the dashboard.
+The inverter exposes its data as scaled 16-bit **Modbus** registers, and an
+edge client (the Raspberry Pi) acts as the Modbus *master*: the inverter never
+volunteers data, so the client has to ask for it. The poller then fans the
+data out three ways: it **stores** it in SQLite, **publishes** it over MQTT,
+and **serves** it to the dashboard.
 
-It also works the **other way** — *Cloud Control*. The poller subscribes to an
-MQTT command topic; when the cloud (or the dashboard) sends a setting, the
-poller turns it into a Modbus **write** (FC 06) to the inverter's holding
-registers — so you can cap output power, limit battery charge/discharge, or
-switch the inverter on/off remotely. This is the "a cloud message becomes a
-Modbus write command" flow from the API overview doc.
+It also works the **other way**, which is *Cloud Control*. The poller
+subscribes to an MQTT command topic. When the cloud (or the dashboard) sends a
+command, the poller turns it into a Modbus **write**: coils (FC 05) to turn
+the inverter on or off, switch the relay, or clear faults, and EEPROM
+registers (FC 06) for the battery-protection settings.
 
 ```
-┌─────────────────────┐   Modbus (FC 04 read)  ┌──────────────────────────┐  HTTP/JSON  ┌───────────┐
-│ simulator/           │ <── poll every 3s ─────│ poller/                   │ ─────────── │  Browser   │
-│  inverter_sim.py     │  16-bit registers ────>│  poller.py (edge gateway) │ /api/live   │  dashboard │
-│  (fake inverter,     │                        │   decode + scale          │ /api/history│  + controls│
-│   Modbus TCP :5020)  │ <── FC 06 write ───────│        │        │         │ /api/command└───────────┘
-└─────────────────────┘   (control settings)    │        ▼        ▼         │
-                                                │   SQLite DB   MQTT pub/sub │<─> MQTT broker <─> cloud / HA / …
+┌──────────────────────┐  Modbus FC 04 read     ┌──────────────────────────┐  HTTP/JSON  ┌───────────┐
+│ SureSine 2           │ <── poll every 3s ─────│ poller/                   │ ─────────── │  Browser   │
+│  (RS-485, RTU)       │  16-bit registers ────>│  poller.py (edge gateway) │ /api/live   │  dashboard │
+│ or simulator/        │                        │   decode + scale          │ /api/history│  + controls│
+│  inverter_sim.py     │ <── FC 05 / FC 06 ─────│        │        │         │ /api/command└───────────┘
+│  (Modbus TCP :5020)  │   (commands)           │        ▼        ▼         │
+└──────────────────────┘                        │   SQLite DB   MQTT pub/sub │<─> MQTT broker <─> cloud / HA / …
                                                 │   (history)  (solar/...)   │   (Mosquitto)   data out + cmd in
                                                 └──────────────────────────┘
 ```
 
-Both extra outputs are optional and configured in `config.json`
-(`database.enabled`, `mqtt.enabled`) — turn either off and the rest keeps
-working.
+- **`register_map.json`**: the SureSine 2 register map. `registers` are the
+  live RAM values (addresses are the spec's *PDU Addr* column, written in hex).
+  `controls` are what can be commanded: `switch` and `action` controls are
+  coils, and `setting` controls are EEPROM registers.
+- **`poller/poller.py`**: the edge gateway. It reads the registers in a few
+  contiguous blocks (the SureSine's registers are spread out), applies the
+  scaling, then stores, publishes and serves the data. Uses TCP or RS-485
+  serial, chosen in `config.json`.
+- **`poller/database.py`**: writes every reading to SQLite (`inverter_data.db`).
+  If the register map changes, the old table is kept under a new name
+  (`readings_old_<time>`) and a fresh one is created.
+- **`poller/mqtt_publisher.py`**: publishes readings to MQTT and receives
+  commands.
+- **`poller/static/index.html`**: the dashboard. It has status (from the
+  inverter's LED state), AC power, battery voltage and current, temperatures,
+  energy and hours, decoded faults and alarms, the controls, and power and
+  battery-voltage charts.
+- **`simulator/inverter_sim.py`**: a SureSine 2 300 W / 12 V / 120 V 60 Hz
+  stand-in. It models AC loads, a 12 V battery topped up by a solar charger
+  during the day, and the low-voltage alarm and disconnect (using the LVD,
+  LVR and alarm voltages written to its EEPROM). It also models temperatures,
+  kWh counters, the hourmeter and the relay. It answers FC 03/04/05/06/16.
+  Simulated time runs at 60× by default.
+- **`tools/send_command.py`** and **`tools/mqtt_subscriber.py`**: the "cloud"
+  end of MQTT, for sending commands and watching the data.
 
-- **`simulator/inverter_sim.py`** — a Modbus TCP server that models a realistic
-  8 kW hybrid inverter: solar day curve with passing clouds, two PV strings,
-  house load with appliance spikes, a 10 kWh battery that charges from surplus
-  and discharges at night, temperature, daily/lifetime energy counters.
-  By default simulated time runs at **60×** (a full day in 24 minutes) so you
-  can watch the whole solar curve; set `simulator.time_speed` to `1` in
-  `config.json` for real time.
-- **`poller/poller.py`** — the edge gateway. A Modbus client (uses `pymodbus`,
-  the same library you'd use on a Raspberry Pi) that polls the registers on an
-  interval, applies the scaling from `register_map.json`, then stores +
-  publishes + serves the data. TCP or RS-485 serial, chosen by config.
-- **`poller/database.py`** — *the SQL part*. Writes every reading to a SQLite
-  file (`inverter_data.db`) so history survives restarts and is queryable.
-- **`poller/mqtt_publisher.py`** — *the MQTT part*. Publishes each reading to an
-  MQTT broker (pub/sub) for cloud services, Home Assistant, Grafana, etc., and
-  subscribes to the command topic to receive Cloud Control commands.
-- **`tools/mqtt_subscriber.py`** — a standalone subscriber to watch the MQTT
-  data flow (the "receiving end"); handy for verifying MQTT works.
-- **`tools/send_command.py`** — a standalone command sender (the "cloud" end of
-  Cloud Control): publishes a setting to the command topic so the poller writes
-  it to the inverter over Modbus.
-- **`poller/static/index.html`** — live dashboard: status, stat tiles, power
-  flow chart (PV / load / battery), battery state of charge, a table view, and
-  a **Controls** card (power limit, battery charge/discharge limits, on/off).
-- **`register_map.json`** — the register map (addresses, scaling, units): the
-  read-only `registers` (measurements) plus the writable `controls` (settings),
-  shared by simulator and poller. This mimics a manufacturer's Modbus map.
-- **`config.json`** — connection mode, hosts, ports, poll interval, database,
-  MQTT, and simulator parameters.
+## What is read (every 3 s)
+
+| Name | PDU addr | Scale | Meaning |
+|---|---|---|---|
+| `battery_voltage` | 0x0008 | ×0.01 V | Battery voltage |
+| `battery_current` | 0x0009 | ×0.01 A | DC current drawn from the battery |
+| `ac_voltage` / `ac_current` | 0x000A / 0x000B | ×0.1 V / ×0.01 A | AC output |
+| `heatsink_temp` / `internal_temp` | 0x000C / 0x000E | °C (signed) | Temperatures |
+| `dip_switch` | 0x000F | bits | DIP switch positions |
+| `load_state`, `fault`, `alarm` | 0x0010, 0x0015, 0x0016 | bitfields | Decoded on the dashboard |
+| `hourmeter` | 0x0022–23 | h (32-bit) | Hours with AC on |
+| `kwh_resettable` / `kwh_total` | 0x0024–25 / 0x0051–52 | ×0.1 kWh (32-bit) | Energy delivered |
+| `run_state`, `led_state`, `relay_state` | 0x005C, 0x005D, 0x005F | | AC on/off, LED status 0–7, relay |
+| `ac_power` | 0x005E | ×0.1 W | AC instantaneous power |
+| `rated_*` | 0x0003–0x0006 | | Model ratings (W, DC V, AC V, Hz) |
+
+The spec's descriptions section also lists `kwh_total` at 0x0025, which
+conflicts with its own table. This map follows the table (0x0051–0x0052).
+If the dashboard's lifetime kWh looks wrong on the real unit, that's the
+register to check.
+
+## Commands (Cloud Control)
+
+| Name | Kind | Modbus | Effect |
+|---|---|---|---|
+| `inverter_on` | switch | coil 0x0011 on / 0x0010 off (FC 05) | Turn the AC output on (1) or off (0) |
+| `relay_closed` | switch | coil 0x0019 (FC 05) | Close (1) or open (0) the auxiliary relay |
+| `clear_faults` | action | coil 0x0014 (FC 05) | Clear faults |
+| `clear_alarms` | action | coil 0x0015 (FC 05) | Clear alarms |
+| `reset_kwh` | action | coil 0x0012 (FC 05) | Reset the resettable kWh counter |
+| `low_voltage_disconnect` | setting | EEPROM 0xE003 (FC 06), ×0.01 V | LVD |
+| `low_voltage_reconnect` | setting | EEPROM 0xE004 (FC 06), ×0.01 V | LVR |
+| `lvd_warning_voltage` | setting | EEPROM 0xE005 (FC 06), ×0.01 V | Low-voltage alarm (beep) |
+
+Setting limits (min/max in `register_map.json`) are for the **12 V** model.
+Double them for a 24 V model and quadruple them for 48 V. Out-of-range values
+are clamped, and unknown names are ignored. "Restore factory settings" and
+"reset control" are deliberately left out.
+
+From the dashboard, the switches and actions send immediately, and the
+settings are sent with **Apply settings**. From MQTT (needs a broker):
+
+```bash
+python3 tools/send_command.py inverter_on 0             # AC output off
+python3 tools/send_command.py clear_faults 1
+python3 tools/send_command.py low_voltage_disconnect 11.5
+```
 
 ## Data outputs: SQL and MQTT
 
-**SQLite (the SQL part).** Enabled by default (`database.enabled`). Every
-reading is written to `inverter_data.db` in the project root, with one column
-per register. History survives restarts, and you can query it directly:
+**SQLite.** Every reading goes to `inverter_data.db`, one column per register:
 
 ```bash
-sqlite3 inverter_data.db "SELECT MAX(pv_power), ROUND(AVG(battery_soc),1) FROM readings;"
+sqlite3 inverter_data.db "SELECT MAX(ac_power), MIN(battery_voltage) FROM readings;"
 ```
 
-Delete the `.db` file to reset it (also do this if you change
-`register_map.json`, since the columns come from it).
-
-**MQTT (the MQTT part).** Enabled by default (`mqtt.enabled`) and expects a
-broker on `127.0.0.1:1883`. Install one (e.g. **Mosquitto**), then the poller
-publishes:
+**MQTT.** Expects a broker (e.g. Mosquitto) on `127.0.0.1:1883`:
 
 | Topic | Direction | Payload |
 |---|---|---|
 | `solar/inverter/data` | out | full reading as JSON, every poll |
-| `solar/inverter/<name>` | out | each metric on its own topic (e.g. `.../ac_power`) |
+| `solar/inverter/<name>` | out | each value on its own topic (e.g. `.../battery_voltage`) |
 | `solar/inverter/status` | out | `online` / `offline` (retained) |
-| `solar/inverter/controls` | out | current control settings as JSON (retained) |
-| `solar/inverter/controls/<name>` | out | each setting on its own topic (retained) |
-| `solar/inverter/cmd` | **in** | `{"power_limit_pct": 80, ...}` — set several at once |
-| `solar/inverter/cmd/<name>` | **in** | set one setting; payload is the value (e.g. `50`) |
+| `solar/inverter/controls` | out | switch states and settings as JSON (retained) |
+| `solar/inverter/cmd` | **in** | `{"inverter_on": 0, ...}`, several commands at once |
+| `solar/inverter/cmd/<name>` | **in** | one command; payload is the value |
 
-To watch it, in a third terminal run `python3 tools/mqtt_subscriber.py`
-(or `mosquitto_sub -t 'solar/inverter/#' -v`). If no broker is running the
-poller keeps working and reconnects automatically; set `mqtt.enabled` to
-`false` to turn it off.
+If no broker is running, the poller keeps working and reconnects
+automatically. Set `mqtt.enabled` to `false` to turn MQTT off, or
+`mqtt.accept_commands` to `false` to make it publish-only.
 
-## Cloud Control (writing settings to the inverter)
-
-The read path above is one direction; Cloud Control is the return path. The
-poller subscribes to `solar/inverter/cmd/#`, and each command becomes a Modbus
-**write** (FC 06 Preset Single Register) to the inverter's holding registers.
-The dashboard's **Controls** card uses the very same path via `POST
-/api/command` — it's just another client.
-
-Writable settings (defined in `register_map.json` under `controls`):
-
-| Setting | Range | Effect |
-|---|---|---|
-| `inverter_enable` | 0 / 1 | Turn the inverter output off / on |
-| `power_limit_pct` | 0–100 % | Cap AC output to this share of rated power |
-| `battery_charge_limit` | 0–5000 W | Maximum battery charge power |
-| `battery_discharge_limit` | 0–5000 W | Maximum battery discharge power |
-
-Send a command from the "cloud" (needs a broker running):
+## Run it (simulator)
 
 ```bash
-python3 tools/send_command.py power_limit_pct 50      # curtail AC output to 50%
-python3 tools/send_command.py inverter_enable 0       # switch the inverter off
-python3 tools/send_command.py battery_charge_limit=1500 power_limit_pct=80
+python3 -m venv venv
+venv/bin/pip install -r requirements.txt
+venv/bin/python simulator/inverter_sim.py   # terminal 1 - the "inverter"
+venv/bin/python poller/poller.py            # terminal 2 - poller + dashboard
 ```
 
-Values are validated against the register map (unknown names ignored,
-out-of-range values clamped). The simulator honors the write and changes its
-behaviour, so you can watch the effect on the dashboard or in the data stream.
-Set `mqtt.accept_commands` to `false` in `config.json` to make the poller
-publish-only (the dashboard `POST /api/command` still works).
+Then open **http://localhost:8080**.
 
-## Run it
+## Connect the real SureSine 2 (Raspberry Pi)
 
-```bash
-pip install -r requirements.txt
-./run.sh
-```
+1. **Wiring:** use a USB-to-RS485 adapter. Connect the adapter's **A** to the
+   SureSine's EIA-485 **A** terminal and **B** to **B**, then plug the adapter
+   into the Pi. It shows up as `/dev/ttyUSB0` (check with `ls /dev/ttyUSB*`).
+   If the poller gets no response, swap A and B. Adapter makers don't all
+   label them the same way.
+2. **`config.json` → `inverter`:** set `"mode": "serial"`. The `serial` block
+   is already set to the spec's fixed settings: 9600 baud, 8 data bits, no
+   parity, **2 stop bits**, port `/dev/ttyUSB0`. `device_id` is 1 (the
+   SureSine default).
+3. **Serial-port permission:** run `sudo usermod -aG dialout $USER`, then log
+   out and back in.
+4. Stop the simulator and run only `venv/bin/python poller/poller.py`.
 
-Then open **http://localhost:8080**. The dashboard refreshes every poll
-interval (3 s), supports light/dark mode, and shows tooltips on hover.
+Only the 700–2500 W SureSine 2 models have Modbus TCP over Ethernet (port 502,
+default IP 192.168.1.253). For those, `"mode": "tcp"` with that host and port
+works too.
 
-Run the pieces separately if you prefer:
+Notes:
 
-```bash
-python3 simulator/inverter_sim.py   # terminal 1 - the "inverter"
-python3 poller/poller.py            # terminal 2 - poller + dashboard
-```
-
-## JSON API
-
-| Endpoint | Returns |
-|---|---|
-| `GET /api/live` | Latest decoded reading (plus `connected` flag) |
-| `GET /api/history` | Rolling buffer of readings (default: 1 h at 3 s) |
-| `GET /api/controls` | Control definitions (min/max/label) + current values |
-| `POST /api/command` | Write settings, e.g. `{"power_limit_pct": 50}`; returns what was applied |
-
-## Swapping in the real inverter
-
-1. Get the manufacturer's **Modbus register map** from the manual/vendor
-   portal and rewrite `register_map.json` to match (addresses, scale factors,
-   signedness, 32-bit registers). Map the read-only measurements under
-   `registers` and the writable settings under `controls` (with the real
-   holding-register addresses and min/max limits) — some inverters expect
-   FC 16 or a control-mode "unlock" register before writes are accepted.
-2. Set the connection in `config.json` → `inverter`:
-   - **Networked inverter (Ethernet/Wi-Fi):** keep `"mode": "tcp"`, set
-     `host` to the inverter's IP and `port` to **502**.
-   - **RS-485 (USB adapter):** set `"mode": "serial"` and fill in the
-     `serial` block (`port` is `COM3` etc. on Windows, `/dev/ttyUSB0` on
-     Linux; plus `baudrate`/`parity`/`stopbits` from the manual). No code
-     change needed — the poller picks the client based on `mode`.
-   - Set `device_id` to the inverter's Modbus unit/slave id.
-3. Stop running the simulator.
-
-Notes from the inverter-integration doc worth keeping in mind:
-
-- Poll every 2–5 s; polling too fast can crash some inverters' interfaces.
-- Values usually need scaling (e.g., raw `1500` ÷ 10 = `150.0 W`) — that's
-  what the `scale` field in the register map does.
-- If multiple devices share an RS-485 bus, they need unique unit IDs
-  (`inverter.device_id` in `config.json`).
+- Poll every 2–5 s. Polling too fast can overload some inverters' interfaces.
+- If several devices share one RS-485 bus, each needs a unique Modbus ID.

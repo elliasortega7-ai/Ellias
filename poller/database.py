@@ -8,7 +8,8 @@ data (daily energy, peaks, averages, etc.).
 SQLite is used because it needs no server and ships with Python - ideal for
 a Raspberry Pi edge gateway. The table columns are generated automatically
 from register_map.json, so when you swap in the real inverter's register map
-the schema follows along (delete the .db file once to rebuild it).
+the schema follows along (if the columns no longer match, the old table is
+kept under a new name and a fresh one is created).
 
 If you later move to a networked database, the same shape maps onto
 Postgres/MySQL or a time-series DB like InfluxDB with minimal change.
@@ -17,6 +18,7 @@ Postgres/MySQL or a time-series DB like InfluxDB with minimal change.
 import logging
 import sqlite3
 import threading
+import time
 
 
 class ReadingStore:
@@ -35,6 +37,14 @@ class ReadingStore:
     def _create_table(self):
         cols = ", ".join(f'"{c}" REAL' for c in self.columns)
         with self._lock, self._conn:
+            existing = [r["name"] for r in self._conn.execute("PRAGMA table_info(readings)")]
+            if existing and set(existing) != {"id", "timestamp", *self.columns}:
+                # register_map.json changed (e.g. a different inverter): keep the old
+                # data in a side table instead of failing every insert.
+                backup = f"readings_old_{int(time.time())}"
+                self._conn.execute(f'ALTER TABLE readings RENAME TO "{backup}"')
+                self._conn.execute("DROP INDEX IF EXISTS idx_readings_ts")
+                logging.warning("Register map changed: old readings moved to table %s", backup)
             self._conn.execute(
                 f"CREATE TABLE IF NOT EXISTS readings ("
                 f"id INTEGER PRIMARY KEY AUTOINCREMENT, "

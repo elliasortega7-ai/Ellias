@@ -36,8 +36,8 @@ def on_message(client, userdata, msg):
         try:
             d = json.loads(msg.payload)
             print(f"[{ts}] {msg.topic}: "
-                  f"PV={d.get('pv_power')}W  load={d.get('load_power')}W  "
-                  f"batt={d.get('battery_power')}W  SOC={d.get('battery_soc')}%")
+                  f"AC={d.get('ac_power')}W  batt={d.get('battery_voltage')}V "
+                  f"{d.get('battery_current')}A  fault={d.get('fault')}  alarm={d.get('alarm')}")
         except json.JSONDecodeError:
             print(f"[{ts}] {msg.topic}: {msg.payload.decode(errors='replace')}")
     else:

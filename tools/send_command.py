@@ -2,23 +2,24 @@
 
 Publishes a control command to the inverter's MQTT command topic. The poller is
 subscribed there; it receives the message and translates it into a Modbus write
-(FC 06) to the inverter. This is the exact flow from the API overview: a cloud
-message becomes a Modbus write command.
+to the inverter (FC 05 coil or FC 06 register). This is the exact flow from the
+API overview: a cloud message becomes a Modbus write command.
 
 Examples (simulator + poller running, mqtt.enabled=true, a broker up):
 
-    # Limit AC output to 50% of rated power
-    python3 tools/send_command.py power_limit_pct 50
+    # Turn the SureSine's AC output off, then back on (coils 0x0010 / 0x0011)
+    python3 tools/send_command.py inverter_on 0
+    python3 tools/send_command.py inverter_on 1
 
-    # Turn the inverter off, then back on
-    python3 tools/send_command.py inverter_enable 0
-    python3 tools/send_command.py inverter_enable 1
+    # Close the auxiliary relay, clear faults
+    python3 tools/send_command.py relay_closed 1
+    python3 tools/send_command.py clear_faults 1
 
-    # Cap battery charge power to 1500 W
-    python3 tools/send_command.py battery_charge_limit 1500
+    # Change the low voltage disconnect setting (EEPROM 0xE003, FC 06)
+    python3 tools/send_command.py low_voltage_disconnect 11.5
 
-    # Send several settings at once (published as one JSON message)
-    python3 tools/send_command.py power_limit_pct=80 battery_discharge_limit=2000
+    # Send several commands at once (published as one JSON message)
+    python3 tools/send_command.py low_voltage_disconnect=11.4 low_voltage_reconnect=12.6
 
 Watch the effect with tools/mqtt_subscriber.py or the dashboard's Controls card.
 """

@@ -9,9 +9,20 @@ then fans the data out three ways:
   - stores it in SQLite               (database.py  - persistent history)
   - publishes it to an MQTT broker    (mqtt_publisher.py - pub/sub push)
   - serves a live web dashboard + JSON API:
-        GET /              dashboard
-        GET /api/live      latest decoded reading
-        GET /api/history   rolling buffer of decoded readings (from SQLite)
+        GET  /              dashboard
+        GET  /api/live      latest decoded reading
+        GET  /api/history   rolling buffer of decoded readings (from SQLite)
+        GET  /api/controls  control definitions + current values
+        POST /api/command   {name: value} -> Modbus write (Cloud Control)
+
+The register map is laid out for the Morningstar SureSine 2. Its registers are
+scattered (0x0003-0x0027, then 0x0050-0x005F), so they are read in a few
+contiguous blocks rather than one big read.
+
+Controls come in three kinds (see register_map.json):
+  "switch"  - on/off, written as coils (FC 05), state read from a live register
+  "action"  - a one-shot button (clear faults...), written as a coil (FC 05)
+  "setting" - an EEPROM holding register, read FC 03 / written FC 06
 
 The Modbus connection is chosen by config.json's inverter.mode:
   "tcp"    -> ModbusTcpClient  (networked inverter, or the simulator)
@@ -37,22 +48,60 @@ from mqtt_publisher import MqttPublisher
 ROOT = Path(__file__).resolve().parent.parent
 CONFIG = json.loads((ROOT / "config.json").read_text())
 _MAP = json.loads((ROOT / "register_map.json").read_text())
-REGISTER_MAP = _MAP["registers"]
-CONTROLS = _MAP.get("controls", [])            # writable holding registers
-CONTROL_BY_NAME = {c["name"]: c for c in CONTROLS}
 
-READ_START = min(r["address"] for r in REGISTER_MAP)
-READ_COUNT = max(r["address"] + r["words"] for r in REGISTER_MAP) - READ_START
+
+def addr(value):
+    """Register addresses may be written as ints or hex strings ("0x005E")."""
+    return int(value, 0) if isinstance(value, str) else int(value)
+
+
+REGISTER_MAP = _MAP["registers"]
+for _r in REGISTER_MAP:
+    _r["address"] = addr(_r["address"])
+READ_FUNCTION = int(_MAP.get("read_function", 4))
+
+CONTROLS = _MAP.get("controls", [])
+for _c in CONTROLS:
+    _c.setdefault("kind", "setting")
+    if "address" in _c:
+        _c["address"] = addr(_c["address"])
+    if "coil" in _c:
+        _c["coil"] = addr(_c["coil"])
+    for _side in ("on", "off"):
+        if _side in _c:
+            _c[_side]["coil"] = addr(_c[_side]["coil"])
+CONTROL_BY_NAME = {c["name"]: c for c in CONTROLS}
+SETTINGS = [c for c in CONTROLS if c["kind"] == "setting"]
+
+SETTINGS_REFRESH_SECONDS = 60   # EEPROM settings rarely change; don't re-read every poll
+
+
+def plan_blocks(regs, max_gap=8, max_len=120):
+    """Group registers into contiguous read blocks [(start, count), ...].
+    Small gaps (reserved registers) are read through; big gaps start a new block."""
+    blocks = []
+    for r in sorted(regs, key=lambda r: r["address"]):
+        start, end = r["address"], r["address"] + r["words"]
+        if blocks and start - blocks[-1][1] <= max_gap and end - blocks[-1][0] <= max_len:
+            blocks[-1][1] = max(blocks[-1][1], end)
+        else:
+            blocks.append([start, end])
+    return [(s, e - s) for s, e in blocks]
+
+
+READ_BLOCKS = plan_blocks(REGISTER_MAP)
+SETTING_BLOCKS = plan_blocks(SETTINGS)
 
 # In-memory fallback history, used when the SQLite store is disabled.
 history = deque(maxlen=CONFIG["poller"]["history_samples"])
 latest = {"connected": False}
-controls_latest = {}   # last-read control settings, for the dashboard/API
+settings_latest = {}   # last-read EEPROM setting values
+settings_read_at = 0.0
 lock = threading.Lock()
 
 # One Modbus client is shared by the poll loop (reads) and command handling
 # (writes); client_lock serializes access so the two threads never overlap on
-# the wire. A Modbus transaction must complete before the next one starts.
+# the wire. On RS-485 especially, a transaction must finish before the next.
 client = None
 client_lock = threading.Lock()
 
@@ -65,7 +114,8 @@ def build_client():
     inv = CONFIG["inverter"]
     if inv.get("mode", "tcp") == "serial":
         s = inv["serial"]
-        logging.info("Modbus RTU (serial) on %s @ %s baud", s["port"], s["baudrate"])
+        logging.info("Modbus RTU (serial) on %s @ %s baud, %s%s%s",
+                     s["port"], s["baudrate"], s["bytesize"], s["parity"], s["stopbits"])
         return ModbusSerialClient(
             port=s["port"], baudrate=s["baudrate"], parity=s["parity"],
             stopbits=s["stopbits"], bytesize=s["bytesize"], timeout=3,
@@ -74,20 +124,34 @@ def build_client():
     return ModbusTcpClient(inv["host"], port=inv["port"], timeout=3)
 
 
-def decode(words):
-    """Turn a raw register block into scaled engineering values."""
+def scale_value(raw, reg):
+    if reg.get("signed") and reg["words"] == 1 and raw >= 0x8000:
+        raw -= 0x10000
+    value = raw * reg["scale"]
+    return round(value, 3) if reg["scale"] < 1 else value
+
+
+def decode(image, regs):
+    """Turn {address: raw word} into scaled engineering values for `regs`."""
     out = {}
-    for reg in REGISTER_MAP:
-        idx = reg["address"] - READ_START
-        if reg["words"] == 2:
-            raw = (words[idx] << 16) | words[idx + 1]
-        else:
-            raw = words[idx]
-            if reg["signed"] and raw >= 0x8000:
-                raw -= 0x10000
-        value = raw * reg["scale"]
-        out[reg["name"]] = round(value, 3) if reg["scale"] < 1 else value
+    for reg in regs:
+        a = reg["address"]
+        raw = (image[a] << 16) | image[a + 1] if reg["words"] == 2 else image[a]
+        out[reg["name"]] = scale_value(raw, reg)
     return out
+
+
+def read_blocks(c, blocks, function):
+    """Read each block and return one {address: raw word} image. Caller holds client_lock."""
+    device_id = CONFIG["inverter"]["device_id"]
+    reader = c.read_input_registers if function == 4 else c.read_holding_registers
+    image = {}
+    for start, count in blocks:
+        rr = reader(start, count=count, device_id=device_id)
+        if rr.isError():
+            raise IOError(f"FC{function:02d} read of 0x{start:04X}+{count} failed: {rr}")
+        image.update(zip(range(start, start + count), rr.registers))
+    return image
 
 
 def store_reading(sample):
@@ -126,36 +190,42 @@ def _reset_client():
             client = None
 
 
-def read_controls():
-    """Read the inverter's current control settings (FC 03 Read Holding
-    Registers) and return them as scaled {name: value}."""
-    if not CONTROLS:
+def read_settings():
+    """Read the EEPROM settings (FC 03) and cache them."""
+    global settings_read_at
+    if not SETTINGS:
         return {}
-    inv = CONFIG["inverter"]
-    start = min(c["address"] for c in CONTROLS)
-    count = max(c["address"] + c["words"] for c in CONTROLS) - start
     with client_lock:
-        c = _ensure_client()
-        rr = c.read_holding_registers(start, count=count, device_id=inv["device_id"])
-    if rr.isError():
-        raise IOError(f"control read error: {rr}")
-    out = {}
-    for ctl in CONTROLS:
-        raw = rr.registers[ctl["address"] - start]
-        if ctl.get("signed") and raw >= 0x8000:
-            raw -= 0x10000
-        value = raw * ctl["scale"]
-        out[ctl["name"]] = round(value, 3) if ctl["scale"] < 1 else value
-    return out
+        image = read_blocks(_ensure_client(), SETTING_BLOCKS, 3)
+    values = decode(image, SETTINGS)
+    with lock:
+        settings_latest.clear()
+        settings_latest.update(values)
+        settings_read_at = time.monotonic()
+    return values
+
+
+def control_values():
+    """Current value of every switch and setting, for the dashboard and MQTT."""
+    with lock:
+        values = dict(settings_latest)
+        for ctl in CONTROLS:
+            if ctl["kind"] == "switch" and ctl["state_register"] in latest:
+                values[ctl["name"]] = 1 if latest[ctl["state_register"]] else 0
+    return values
 
 
 def write_controls(updates):
-    """Apply {name: value} settings to the inverter with Modbus writes (FC 06
-    Preset Single Register) - the "Cloud Control" path. Unknown names are
-    ignored and out-of-range values are clamped to register_map.json limits.
-    Returns the dict of values actually written."""
-    inv = CONFIG["inverter"]
+    """Apply {name: value} commands to the inverter - the "Cloud Control" path.
+
+      switch:  truthy -> write the "on" coil, falsy -> the "off" coil (FC 05)
+      action:  truthy -> pulse the action coil (FC 05); falsy is ignored
+      setting: number, clamped to min/max, written to EEPROM (FC 06)
+
+    Unknown names are ignored. Returns the dict of commands actually sent."""
+    device_id = CONFIG["inverter"]["device_id"]
     applied = {}
+    wrote_setting = False
     try:
         with client_lock:
             c = _ensure_client()
@@ -169,69 +239,87 @@ def write_controls(updates):
                 except (TypeError, ValueError):
                     logging.warning("Ignoring non-numeric value for '%s': %r", name, value)
                     continue
-                value = max(ctl.get("min", 0), min(ctl.get("max", 0xFFFF), value))
-                raw = round(value / ctl["scale"]) & 0xFFFF
-                rr = c.write_register(ctl["address"], raw, device_id=inv["device_id"])
+
+                if ctl["kind"] == "setting":
+                    value = max(ctl.get("min", 0), min(ctl.get("max", 0xFFFF), value))
+                    raw = round(value / ctl["scale"]) & 0xFFFF
+                    rr = c.write_register(ctl["address"], raw, device_id=device_id)
+                    shown = round(value, 3) if ctl["scale"] < 1 else int(value)
+                    wrote_setting = True
+                elif ctl["kind"] == "switch":
+                    side = ctl["on"] if value else ctl["off"]
+                    rr = c.write_coil(side["coil"], bool(side["value"]), device_id=device_id)
+                    shown = 1 if value else 0
+                elif ctl["kind"] == "action":
+                    if not value:
+                        continue
+                    rr = c.write_coil(ctl["coil"], True, device_id=device_id)
+                    shown = 1
+                else:
+                    logging.warning("Control '%s' has unknown kind '%s'", name, ctl["kind"])
+                    continue
+
                 if rr.isError():
                     logging.warning("Modbus write failed for '%s': %s", name, rr)
                     continue
-                applied[name] = int(value) if ctl["scale"] >= 1 else round(value, 3)
-                logging.info("control write: %s <- %s", name, applied[name])
+                applied[name] = shown
+                logging.info("control write: %s <- %s", name, shown)
     except Exception as exc:
         logging.warning("Control write failed: %s", exc)
         _reset_client()
+
     if applied:
-        refresh_controls()   # re-read + broadcast the new state (lock already released)
+        # Read back straight away so the dashboard/MQTT show the new state now,
+        # not at the next poll.
+        if wrote_setting:
+            try:
+                read_settings()
+            except Exception as exc:
+                logging.warning("Settings read-back failed: %s", exc)
+        poll_once()
     return applied
 
 
-def refresh_controls():
-    """Re-read the control settings and push them to the dashboard cache and MQTT."""
+def poll_once():
+    """Read every live register block once and fan the result out."""
+    global settings_read_at
+    sample = None
     try:
-        current = read_controls()
+        with client_lock:
+            c = _ensure_client()
+            if c.connected:
+                sample = decode(read_blocks(c, READ_BLOCKS, READ_FUNCTION), REGISTER_MAP)
+                sample["timestamp"] = time.time()
+            else:
+                logging.warning("Cannot connect to inverter (%s)",
+                                CONFIG["inverter"].get("mode", "tcp"))
     except Exception as exc:
-        logging.warning("Control read failed: %s", exc)
-        return None
-    with lock:
-        controls_latest.clear()
-        controls_latest.update(current)
+        logging.warning("Poll failed: %s", exc)
+        _reset_client()
+
+    if not sample:
+        with lock:
+            latest["connected"] = False
+        return
+
+    store_reading(sample)
     if mqtt_pub is not None:
-        mqtt_pub.publish_controls(current)
-    return current
+        mqtt_pub.publish(sample)
+    if SETTINGS and time.monotonic() - settings_read_at > SETTINGS_REFRESH_SECONDS:
+        try:
+            read_settings()
+        except Exception as exc:
+            logging.warning("Settings read failed: %s", exc)
+            settings_read_at = time.monotonic()   # don't retry every poll
+    if mqtt_pub is not None:
+        mqtt_pub.publish_controls(control_values())
 
 
 def poll_loop():
-    inv = CONFIG["inverter"]
     interval = CONFIG["poller"]["interval_seconds"]
     while True:
         start = time.monotonic()
-        sample = None
-        try:
-            with client_lock:
-                c = _ensure_client()
-                if c.connected:
-                    rr = c.read_input_registers(
-                        READ_START, count=READ_COUNT, device_id=inv["device_id"]
-                    )
-                    if not rr.isError():
-                        sample = decode(rr.registers)
-                        sample["timestamp"] = time.time()
-                    else:
-                        logging.warning("Modbus error response: %s", rr)
-                else:
-                    logging.warning("Cannot connect to inverter (%s)", inv.get("mode", "tcp"))
-        except Exception as exc:
-            logging.warning("Poll failed: %s", exc)
-            _reset_client()
-
-        if sample:
-            store_reading(sample)
-            if mqtt_pub is not None:
-                mqtt_pub.publish(sample)
-            refresh_controls()
-        else:
-            with lock:
-                latest["connected"] = False
+        poll_once()
         time.sleep(max(0.1, interval - (time.monotonic() - start)))
 
 
@@ -265,11 +353,9 @@ def api_history():
 
 @app.get("/api/controls")
 def api_controls():
-    """Control definitions (name/label/min/max/unit) plus their current values,
-    so the dashboard can build the control widgets and show live settings."""
-    with lock:
-        values = dict(controls_latest)
-    return jsonify({"controls": CONTROLS, "values": values})
+    """Control definitions plus their current values, so the dashboard can
+    build the control widgets and show live settings."""
+    return jsonify({"controls": CONTROLS, "values": control_values()})
 
 
 @app.post("/api/command")
@@ -280,15 +366,16 @@ def api_command():
     if not isinstance(updates, dict):
         return jsonify({"error": "body must be a JSON object of {control: value}"}), 400
     applied = write_controls(updates)
-    with lock:
-        values = dict(controls_latest)
     status = 200 if applied else 400
-    return jsonify({"applied": applied, "values": values}), status
+    return jsonify({"applied": applied, "values": control_values()}), status
 
 
 def main():
     global store, mqtt_pub
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
+    logging.info("Register map: %s (%d registers in %d read blocks: %s)",
+                 _MAP.get("device", "inverter"), len(REGISTER_MAP), len(READ_BLOCKS),
+                 ", ".join(f"0x{s:04X}+{n}" for s, n in READ_BLOCKS))
 
     if CONFIG.get("database", {}).get("enabled", False):
         db_path = ROOT / CONFIG["database"]["path"]
@@ -298,7 +385,7 @@ def main():
     mqtt_pub = MqttPublisher(CONFIG.get("mqtt", {}), command_handler=write_controls)
     mqtt_pub.start()
     if CONTROLS:
-        logging.info("Cloud Control enabled: %d writable settings (%s)",
+        logging.info("Cloud Control enabled: %d controls (%s)",
                      len(CONTROLS), ", ".join(CONTROL_BY_NAME))
 
     threading.Thread(target=poll_loop, daemon=True).start()
