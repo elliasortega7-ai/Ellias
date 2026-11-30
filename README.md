@@ -109,6 +109,11 @@ python3 tools/send_command.py low_voltage_disconnect 11.5
 
 ### Inverter switches that affect control
 
+**Working setup (tested on the SI-300-12-120-60-B):** mode switch on
+**REMOTE (II)**, **DIP 1 ON** (Digital Control), all other DIP switches OFF,
+and nothing wired to the REMOTE pins. With that, the dashboard's and MQTT's
+On/Off commands control the AC output.
+
 From the SureSine quick-start sheet (MS-003785) and testing on an
 SI-300-12-120-60-B. The dashboard's **Inverter setup** card shows all of
 them, read from registers 0x000F (DIP) and 0x0050 (mode switch), and warns
