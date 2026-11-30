@@ -162,6 +162,12 @@
     <div class="issues" id="issues"><span class="issue"><span class="dot"></span>waiting for data&hellip;</span></div>
   </div>
 
+  <div class="card" style="padding-bottom:8px">
+    <h2>Inverter setup</h2>
+    <div class="desc">The AC output mode switch and DIP switches on the inverter, as it reports them. Change them on the inverter itself.</div>
+    <div class="issues" id="setup"><span class="issue"><span class="dot"></span>waiting for data&hellip;</span></div>
+  </div>
+
   <div class="card" id="controlCard" hidden>
     <h2>Inverter controls</h2>
     <div class="desc">Cloud Control: every command here is written to the inverter over Modbus (coils with FC&nbsp;05, settings with FC&nbsp;06). An MQTT message to <code>solar/inverter/cmd</code> does exactly the same thing.</div>
@@ -321,6 +327,34 @@ const FAULT_BITS = { 1: "AC overcurrent", 2: "AC short-circuit", 3: "High voltag
 const ALARM_BITS = { 0: "Heatsink sensor disconnected", 1: "Heatsink sensor shorted",
   2: "Ambient sensor disconnected", 3: "Ambient sensor shorted", 4: "High battery voltage",
   5: "Low battery voltage", 7: "AC overcurrent", 8: "Heatsink above 90 °C", 9: "AC overcurrent" };
+// From the SureSine quick-start sheet (MS-003785): DIP switches, default all OFF.
+const DIP = {
+  1: ["Switch Control", "Digital Control"],
+  2: ["Alarm sound off", "Alarm sound on"],
+  4: ["LVD: custom", "LVD: presets (DIP 5)"],
+  5: ["LVD preset low", "LVD preset high"],
+  6: ["AC always on", "Standby: AC off under 8 W"],
+  7: ["Ethernet write off", "Ethernet write on"],
+  8: ["Bluetooth off", "Bluetooth on"],
+};
+const MODE_SWITCH = { 1: "ON (I)", 2: "REMOTE (II)", 3: "OFF (O)" };
+function lvdPreset(s) {   // DIP 5 preset LVD, scaled for 12 / 24 / 48 V systems
+  const k = Math.round(s.rated_dc_voltage / 12);
+  return (((s.dip_switch >> 4) & 1 ? 11.5 : 10.5) * k).toFixed(1);
+}
+function setupChips(s, dip) {
+  const chip = (cls, text) => `<span class="issue ${cls}"><span class="dot"></span>${text}</span>`;
+  const out = [chip("ok", `Mode switch: ${MODE_SWITCH[s.ac_mode_switch] || s.ac_mode_switch}`)];
+  if (s.ac_mode_switch === 2) out.push(chip("ok", `Remote input: ${s.remote_switch ? "closed" : "open"}`));
+  for (const n of [1, 2, 4, 5, 6, 7, 8]) {
+    if (n === 5 && !dip(4)) continue;                       // DIP 5 only matters with presets
+    if (n === 7 && s.rated_power < 700) continue;           // 700 W models only
+    const on = dip(n);
+    const warn = (n === 1 && !on) || (n === 4 && on) || (n === 6 && on);
+    out.push(chip(warn ? "alarm" : "ok", `DIP ${n} ${on ? "ON" : "OFF"}: ${DIP[n][on]}${n === 5 ? ` (${lvdPreset(s)} V)` : ""}`));
+  }
+  return out.join("");
+}
 const bitsSet = (value, names) => Object.keys(names).filter(b => (value >> b) & 1).map(b => names[b]);
 
 function updateTiles(s) {
@@ -332,17 +366,21 @@ function updateTiles(s) {
   }
   const [cls, label] = LED[s.led_state] || ["fault", "Unknown state " + s.led_state];
   pill.className = "pill " + cls; st.textContent = label;
-  const dip = [0, 1, 2, 3].map(i => (s.dip_switch >> i) & 1 ? "↑" : "↓").join("");
   document.getElementById("meta").textContent =
     `polled ${fmtTime(s.timestamp)} · ${Math.round(s.rated_power)} W · ${Math.round(s.rated_dc_voltage)} V DC → ` +
-    `${Math.round(s.rated_ac_voltage)} V ${s.rated_frequency} Hz · DIP ${dip}`;
+    `${Math.round(s.rated_ac_voltage)} V ${s.rated_frequency} Hz`;
 
   const set = (id, html) => document.getElementById(id).innerHTML = html;
-  // On the SureSine 2 (tested on an SI-300), Modbus on/off commands are
-  // accepted but ignored unless DIP switch 1 is ON.
+  const dip = n => (s.dip_switch >> (n - 1)) & 1;
+  // DIP 1 OFF = "Switch Control": on/off commands are acknowledged but ignored.
   const hint = document.getElementById("acModeHint");
-  if (hint) hint.textContent = (s.dip_switch & 1) ? ""
-    : "DIP switch 1 is OFF: the inverter will ignore On/Off commands from here. Turn DIP 1 ON to allow remote control.";
+  if (hint) hint.textContent = dip(1) ? ""
+    : "DIP 1 is OFF (Switch Control): the inverter ignores On/Off commands from here. Turn DIP 1 ON (Digital Control) to allow it.";
+  // DIP 4 ON = LVD presets: the LVD comes from DIP 5, not the slider.
+  const lvdHint = document.getElementById("lvdDipHint");
+  if (lvdHint) lvdHint.textContent = dip(4)
+    ? `DIP 4 is ON (LVD presets): the inverter uses the DIP 5 preset LVD (${lvdPreset(s)} V), so the LVD slider has no effect. Turn DIP 4 OFF (Custom) to use it.` : "";
+  set("setup", setupChips(s, dip));
   set("tAc", Math.round(s.ac_power) + '<span class="unit">W</span>');
   set("tAcNote", s.run_state ? `${s.ac_voltage.toFixed(1)} V · ${s.ac_current.toFixed(2)} A` : "AC output is off");
   set("tBatt", s.battery_voltage.toFixed(2) + '<span class="unit">V</span>');
@@ -484,6 +522,9 @@ function buildControls(defs, values) {
     const note = document.createElement("div");
     note.id = "settingsNote"; note.className = "ctlmsg err"; note.style.margin = "-2px 0 10px";
     grid.before(note);
+    const lvdNote = document.createElement("div");
+    lvdNote.id = "lvdDipHint"; lvdNote.className = "ctlmsg err"; lvdNote.style.margin = "-2px 0 10px";
+    grid.before(lvdNote);
     for (const def of settings) {
       const wrap = document.createElement("div"); wrap.className = "ctl";
       const label = document.createElement("label"); label.textContent = def.label || def.name;

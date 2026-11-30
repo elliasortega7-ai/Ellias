@@ -107,12 +107,21 @@ python3 tools/send_command.py clear_faults 1
 python3 tools/send_command.py low_voltage_disconnect 11.5
 ```
 
-**DIP switch 1 must be ON for Modbus on/off control.** With it off, the
-SureSine (tested on an SI-300-12-120-60-B) answers the on/off coil commands
-with OK but ignores them, whatever the I / O / II mode switch position.
-The other commands (settings, clear faults/alarms, reset kWh) work either
-way. The dashboard warns when DIP 1 is off (it reads the DIP switches from
-register 0x000F). This isn't in the Modbus spec.
+### Inverter switches that affect control
+
+From the SureSine quick-start sheet (MS-003785) and testing on an
+SI-300-12-120-60-B. The dashboard's **Inverter setup** card shows all of
+them, read from registers 0x000F (DIP) and 0x0050 (mode switch), and warns
+when one blocks a control.
+
+| Switch | Setting | Effect on the software |
+|---|---|---|
+| **DIP 1** | **ON = Digital Control** (needed) | OFF = Switch Control: the on/off commands are answered OK but ignored, in any mode-switch position. |
+| DIP 4 | OFF = Custom LVD (default) | ON = presets from DIP 5 (12 V: 10.5 / 11.5 V), and the LVD slider has no effect. |
+| DIP 6 | OFF = AC always on (default) | ON = standby: AC turns off by itself when the load is under 8 W. |
+| DIP 2 / 8 | alarm sound / Bluetooth | No effect on Modbus. DIP 8 needs a power cycle. |
+| DIP 7 | Ethernet write | 700 W models only (Modbus TCP). |
+| Mode switch | I = ON, O = OFF, II = REMOTE | II follows the REMOTE pins (open = off, closed = on). |
 
 If a command fails, the dashboard shows the reason the inverter gave (for
 example "Modbus exception 2: illegal data address" or "no response"). The

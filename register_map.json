@@ -22,7 +22,7 @@
     { "name": "alarm",                "address": "0x0016", "words": 1, "scale": 1,    "signed": false, "unit": "",    "label": "Alarm bitfield (inverter keeps running)" },
     { "name": "hourmeter",            "address": "0x0022", "words": 2, "scale": 1,    "signed": false, "unit": "h",   "label": "Hours with AC output on" },
     { "name": "kwh_resettable",       "address": "0x0024", "words": 2, "scale": 0.1,  "signed": false, "unit": "kWh", "label": "AC load energy, resettable" },
-    { "name": "ac_mode_switch",       "address": "0x0050", "words": 1, "scale": 1,    "signed": false, "unit": "",    "label": "AC output mode switch (1=on, 2=remote, 3=neutral)" },
+    { "name": "ac_mode_switch",       "address": "0x0050", "words": 1, "scale": 1,    "signed": false, "unit": "",    "label": "AC output mode switch (1=ON, 2=REMOTE, 3=OFF)" },
     { "name": "kwh_total",            "address": "0x0051", "words": 2, "scale": 0.1,  "signed": false, "unit": "kWh", "label": "AC load energy, lifetime" },
     { "name": "run_state",            "address": "0x005C", "words": 1, "scale": 1,    "signed": false, "unit": "",    "label": "Run state (1=AC on, 0=AC off)" },
     { "name": "led_state",            "address": "0x005D", "words": 1, "scale": 1,    "signed": false, "unit": "",    "label": "LED display state (0-7)" },
