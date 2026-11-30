@@ -97,6 +97,7 @@ history = deque(maxlen=CONFIG["poller"]["history_samples"])
 latest = {"connected": False}
 settings_latest = {}   # last-read EEPROM setting values
 settings_read_at = 0.0
+settings_error = None  # why the last EEPROM settings read failed, for the dashboard
 lock = threading.Lock()
 
 # One Modbus client is shared by the poll loop (reads) and command handling
@@ -149,7 +150,7 @@ def read_blocks(c, blocks, function):
     for start, count in blocks:
         rr = reader(start, count=count, device_id=device_id)
         if rr.isError():
-            raise IOError(f"FC{function:02d} read of 0x{start:04X}+{count} failed: {rr}")
+            raise IOError(f"FC{function:02d} read of 0x{start:04X}+{count} failed: {describe_error(rr)}")
         image.update(zip(range(start, start + count), rr.registers))
     return image
 
@@ -192,16 +193,21 @@ def _reset_client():
 
 def read_settings():
     """Read the EEPROM settings (FC 03) and cache them."""
-    global settings_read_at
+    global settings_read_at, settings_error
     if not SETTINGS:
         return {}
-    with client_lock:
-        image = read_blocks(_ensure_client(), SETTING_BLOCKS, 3)
+    try:
+        with client_lock:
+            image = read_blocks(_ensure_client(), SETTING_BLOCKS, 3)
+    except Exception as exc:
+        settings_error = describe_error(exc)
+        raise
     values = decode(image, SETTINGS)
     with lock:
         settings_latest.clear()
         settings_latest.update(values)
         settings_read_at = time.monotonic()
+        settings_error = None
     return values
 
 
@@ -215,6 +221,26 @@ def control_values():
     return values
 
 
+MODBUS_EXCEPTIONS = {
+    1: "illegal function - the inverter does not accept this function code",
+    2: "illegal data address - the inverter does not allow this operation at this address",
+    3: "illegal data value - the inverter rejected this value",
+    4: "device failure - the inverter could not carry out the command",
+    6: "device busy - try again in a moment",
+}
+
+
+def describe_error(result):
+    """Turn a pymodbus error response or exception into a readable reason."""
+    code = getattr(result, "exception_code", None)
+    if code is not None:
+        return f"Modbus exception {code}: {MODBUS_EXCEPTIONS.get(code, 'unknown')}"
+    text = str(result)
+    if "No response" in text or "timeout" in text.lower():
+        return "no response from the inverter (timed out)"
+    return text
+
+
 def write_controls(updates):
     """Apply {name: value} commands to the inverter - the "Cloud Control" path.
 
@@ -222,9 +248,10 @@ def write_controls(updates):
       action:  truthy -> pulse the action coil (FC 05); falsy is ignored
       setting: number, clamped to min/max, written to EEPROM (FC 06)
 
-    Unknown names are ignored. Returns the dict of commands actually sent."""
+    Returns (applied, errors): the commands the inverter accepted, and a
+    readable reason for each one that failed."""
     device_id = CONFIG["inverter"]["device_id"]
-    applied = {}
+    applied, errors = {}, {}
     wrote_setting = False
     try:
         with client_lock:
@@ -232,11 +259,13 @@ def write_controls(updates):
             for name, value in updates.items():
                 ctl = CONTROL_BY_NAME.get(name)
                 if ctl is None:
+                    errors[name] = "unknown control"
                     logging.warning("Ignoring unknown control '%s'", name)
                     continue
                 try:
                     value = float(value)
                 except (TypeError, ValueError):
+                    errors[name] = f"value must be a number, got {value!r}"
                     logging.warning("Ignoring non-numeric value for '%s': %r", name, value)
                     continue
 
@@ -260,11 +289,15 @@ def write_controls(updates):
                     continue
 
                 if rr.isError():
-                    logging.warning("Modbus write failed for '%s': %s", name, rr)
+                    errors[name] = describe_error(rr)
+                    logging.warning("Modbus write failed for '%s': %s", name, errors[name])
                     continue
                 applied[name] = shown
                 logging.info("control write: %s <- %s", name, shown)
     except Exception as exc:
+        for name in updates:
+            if name not in applied and name not in errors:
+                errors[name] = describe_error(exc)
         logging.warning("Control write failed: %s", exc)
         _reset_client()
 
@@ -277,7 +310,7 @@ def write_controls(updates):
             except Exception as exc:
                 logging.warning("Settings read-back failed: %s", exc)
         poll_once()
-    return applied
+    return applied, errors
 
 
 def poll_once():
@@ -355,7 +388,8 @@ def api_history():
 def api_controls():
     """Control definitions plus their current values, so the dashboard can
     build the control widgets and show live settings."""
-    return jsonify({"controls": CONTROLS, "values": control_values()})
+    return jsonify({"controls": CONTROLS, "values": control_values(),
+                    "settings_error": settings_error})
 
 
 @app.post("/api/command")
@@ -365,9 +399,9 @@ def api_command():
     updates = request.get_json(force=True, silent=True)
     if not isinstance(updates, dict):
         return jsonify({"error": "body must be a JSON object of {control: value}"}), 400
-    applied = write_controls(updates)
-    status = 200 if applied else 400
-    return jsonify({"applied": applied, "values": control_values()}), status
+    applied, errors = write_controls(updates)
+    status = 200 if applied and not errors else 207 if applied else 400
+    return jsonify({"applied": applied, "errors": errors, "values": control_values()}), status
 
 
 def main():

@@ -397,13 +397,15 @@ async function sendCommand(payload, what) {
       body: JSON.stringify(payload),
     });
     const data = await res.json();
+    controlValues = data.values || controlValues;
+    const errors = Object.entries(data.errors || {}).map(([name, why]) => `${name}: ${why}`);
     if (res.ok) {
-      controlValues = data.values || controlValues;
-      setCtlMsg(`${what}: written to the inverter ✓`, "ok");
       refresh();   // show the effect now instead of at the next 3 s tick
+      if (errors.length) { setCtlMsg(`${what}: partly written. Failed: ${errors.join("; ")}`, "err"); return false; }
+      setCtlMsg(`${what}: written to the inverter ✓`, "ok");
       return true;
     }
-    setCtlMsg(data.error || `${what}: the inverter rejected the command`, "err");
+    setCtlMsg(errors.length ? `${what} failed: ${errors.join("; ")}` : (data.error || `${what}: the inverter rejected the command`), "err");
   } catch (e) {
     setCtlMsg("network error", "err");
   }
@@ -470,6 +472,9 @@ function buildControls(defs, values) {
 
   if (settings.length) {
     const grid = group("Battery protection settings (saved in the inverter's EEPROM)", body);
+    const note = document.createElement("div");
+    note.id = "settingsNote"; note.className = "ctlmsg err"; note.style.margin = "-2px 0 10px";
+    grid.before(note);
     for (const def of settings) {
       const wrap = document.createElement("div"); wrap.className = "ctl";
       const label = document.createElement("label"); label.textContent = def.label || def.name;
@@ -479,19 +484,30 @@ function buildControls(defs, values) {
       const out = document.createElement("span"); out.className = "val";
       const digits = (String(def.step || 1).split(".")[1] || "").length;
       const show = () => out.textContent = Number(range.value).toFixed(digits) + (def.unit ? " " + def.unit : "");
-      range.value = values[def.name] ?? def.min; show();
+      // Never start a slider from a made-up value: if the inverter's current
+      // setting hasn't been read yet, keep the slider locked so "Apply" can't
+      // write the slider's minimum to the inverter by accident.
+      const known = values[def.name] !== undefined;
+      range.disabled = !known;
+      range.value = known ? values[def.name] : def.min;
+      show(); if (!known) out.textContent = "not read";
       range.oninput = () => {
         show(); settingsDirty = true;
         document.getElementById("applyBtn").disabled = false; setCtlMsg("unsaved setting changes", "");
       };
       row.append(range, out); wrap.append(label, row); grid.appendChild(wrap);
-      settingEls[def.name] = { get: () => Number(range.value), set: v => { range.value = v; show(); } };
+      settingEls[def.name] = {
+        get: () => Number(range.value),
+        known: () => !range.disabled,
+        set: v => { range.disabled = false; range.value = v; show(); },
+      };
     }
     const btn = document.getElementById("applyBtn");
     btn.hidden = false;
     btn.onclick = async () => {
       const payload = {};
-      for (const name in settingEls) payload[name] = settingEls[name].get();
+      for (const name in settingEls) if (settingEls[name].known()) payload[name] = settingEls[name].get();
+      if (!Object.keys(payload).length) { setCtlMsg("settings haven't been read from the inverter yet", "err"); return; }
       btn.disabled = true;
       if (await sendCommand(payload, "settings")) { settingsDirty = false; syncControlValues(controlValues); }
       else btn.disabled = false;
@@ -514,6 +530,9 @@ async function refreshControls() {
     controlValues = data.values || {};
     if (!controlsBuilt) buildControls(data.controls || [], controlValues);
     else syncControlValues(controlValues);
+    const note = document.getElementById("settingsNote");
+    if (note) note.textContent = data.settings_error
+      ? `Couldn't read the current settings from the inverter (${data.settings_error}), so the sliders are locked.` : "";
   } catch (e) { /* keep last-known state */ }
 }
 

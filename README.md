@@ -107,6 +107,20 @@ python3 tools/send_command.py clear_faults 1
 python3 tools/send_command.py low_voltage_disconnect 11.5
 ```
 
+If a command fails, the dashboard shows the reason the inverter gave (for
+example "Modbus exception 2: illegal data address" or "no response"). The
+settings sliders stay locked until the inverter's current values have been
+read, so **Apply settings** can never write a placeholder value.
+
+**Write test.** To check which writes the real inverter accepts, stop the
+poller (only one program can use the serial port), then run:
+
+```bash
+venv/bin/python tools/write_test.py           # safe: link check, clear alarms, EEPROM read, LVD written back unchanged
+venv/bin/python tools/write_test.py --relay   # also close/open the relay
+venv/bin/python tools/write_test.py --ac      # also AC off for 5 s, then on
+```
+
 ## Data outputs: SQL and MQTT
 
 **SQLite.** Every reading goes to `inverter_data.db`, one column per register:
