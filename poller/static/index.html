@@ -338,6 +338,11 @@ function updateTiles(s) {
     `${Math.round(s.rated_ac_voltage)} V ${s.rated_frequency} Hz · DIP ${dip}`;
 
   const set = (id, html) => document.getElementById(id).innerHTML = html;
+  // On the SureSine 2 (tested on an SI-300), Modbus on/off commands are
+  // accepted but ignored unless DIP switch 1 is ON.
+  const hint = document.getElementById("acModeHint");
+  if (hint) hint.textContent = (s.dip_switch & 1) ? ""
+    : "DIP switch 1 is OFF: the inverter will ignore On/Off commands from here. Turn DIP 1 ON to allow remote control.";
   set("tAc", Math.round(s.ac_power) + '<span class="unit">W</span>');
   set("tAcNote", s.run_state ? `${s.ac_voltage.toFixed(1)} V · ${s.ac_current.toFixed(2)} A` : "AC output is off");
   set("tBatt", s.battery_voltage.toFixed(2) + '<span class="unit">V</span>');
@@ -451,6 +456,10 @@ function buildControls(defs, values) {
         send(0);
       };
       paint(); sw.append(on, off); wrap.append(label, sw); grid.appendChild(wrap);
+      if (def.name === "inverter_on") {
+        const hint = document.createElement("div");
+        hint.id = "acModeHint"; hint.className = "ctlmsg err"; wrap.appendChild(hint);
+      }
       switchEls[def.name] = { set: v => { cur = Number(v); paint(); } };
     }
   }

@@ -107,6 +107,13 @@ python3 tools/send_command.py clear_faults 1
 python3 tools/send_command.py low_voltage_disconnect 11.5
 ```
 
+**DIP switch 1 must be ON for Modbus on/off control.** With it off, the
+SureSine (tested on an SI-300-12-120-60-B) answers the on/off coil commands
+with OK but ignores them, whatever the I / O / II mode switch position.
+The other commands (settings, clear faults/alarms, reset kWh) work either
+way. The dashboard warns when DIP 1 is off (it reads the DIP switches from
+register 0x000F). This isn't in the Modbus spec.
+
 If a command fails, the dashboard shows the reason the inverter gave (for
 example "Modbus exception 2: illegal data address" or "no response"). The
 settings sliders stay locked until the inverter's current values have been

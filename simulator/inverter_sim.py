@@ -249,7 +249,7 @@ class SureSineModel:
             "ac_current": ac_w / ac_v if ac_v else 0.0,
             "heatsink_temp": self.heatsink_c,
             "internal_temp": self.internal_c,
-            "dip_switch": 0,
+            "dip_switch": 1,   # DIP 1 ON = Modbus on/off control enabled
             "load_state": load_state,
             "heatsink_temp_status": 1 if self.heatsink_c > 90 else 0,
             "internal_temp_status": 0,
